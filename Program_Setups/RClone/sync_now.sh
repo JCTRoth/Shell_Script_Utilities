@@ -23,6 +23,10 @@ RCLONE_OPTS="--transfers 4 --low-level-retries 10"
 DRY_RUN=false
 
 CONFIG_FILE="$HOME/.config/rclone-sync/config"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+
+# shellcheck source=rclone-sync-lib.sh
+. "$SCRIPT_DIR/rclone-sync-lib.sh"
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -40,13 +44,6 @@ Usage:
 EOF
 }
 
-config_value() {
-    local key="$1"
-    if [ -f "$CONFIG_FILE" ]; then
-        grep -m1 "^${key}=" "$CONFIG_FILE" 2>/dev/null | cut -d= -f2- || true
-    fi
-}
-
 list_remotes() {
     rclone listremotes 2>/dev/null | sed 's/:$//' || true
 }
@@ -54,22 +51,6 @@ list_remotes() {
 remote_is_configured() {
     local remote="$1"
     [ -n "$remote" ] && list_remotes | grep -Fxq -- "$remote"
-}
-
-rclone_cache_dir() {
-    local dir
-    dir=$(rclone config paths 2>/dev/null | sed -n 's/^Cache dir:[[:space:]]*//p' | head -1 || true)
-    if [ -z "$dir" ]; then
-        dir="${XDG_CACHE_HOME:-$HOME/.cache}/rclone"
-    fi
-    printf '%s' "$dir"
-}
-
-session_component() {
-    printf '%s' "$1" \
-        | sed 's|^[/\\]*||; s|[/\\]*$||' \
-        | sed 's/[[:space:]\\/:?*]/_/g' \
-        | sed 's/{[^}]*}//'
 }
 
 apply_config_paths() {
@@ -159,10 +140,18 @@ UPLOAD_REMOTE="$REMOTE:$UPLOAD_REMOTE_PATH"
 
 # 3. Check local folders
 header "Checking Local Folders"
+sync_local_ready=true
 for dir in "$SYNC_LOCAL" "$UPLOAD_LOCAL"; do
     if [ ! -d "$dir" ]; then
-        mkdir -p "$dir"
-        info "Created: $dir"
+        if [ "$DRY_RUN" = true ]; then
+            info "DRY-RUN: would create local folder: $dir"
+        else
+            mkdir -p "$dir"
+            info "Created: $dir"
+        fi
+        if [ "$dir" = "$SYNC_LOCAL" ]; then
+            sync_local_ready=false
+        fi
     else
         ok "$dir"
     fi
@@ -178,11 +167,21 @@ ok "Connection OK"
 
 # 5. Ensure remote directories exist
 header "Ensuring Remote Directories"
+sync_remote_ready=true
+upload_remote_ready=true
 for path in "$SYNC_REMOTE_PATH" "$UPLOAD_REMOTE_PATH"; do
     full="$REMOTE:$path"
     if ! rclone lsf "$full" &>/dev/null; then
-        rclone mkdir "$full"
-        info "Created remote: $full"
+        if [ "$DRY_RUN" = true ]; then
+            info "DRY-RUN: would create remote directory: $full"
+        else
+            rclone mkdir "$full"
+            info "Created remote: $full"
+        fi
+        case "$path" in
+            "$SYNC_REMOTE_PATH") sync_remote_ready=false ;;
+            "$UPLOAD_REMOTE_PATH") upload_remote_ready=false ;;
+        esac
     else
         ok "Exists: $full"
     fi
@@ -203,27 +202,33 @@ bisync_track="$BISYNC_DIR/${bisync_prefix}.path1.lst"
 bisync_track2="$BISYNC_DIR/${bisync_prefix}.path2.lst"
 
 needs_resync=false
-if [ -f "${bisync_track}-err" ]; then
-    info "Stale bisync error state detected — cleaning and forcing --resync"
-    rm -f "$BISYNC_DIR/${bisync_prefix}.path1.lst-err" \
-          "$BISYNC_DIR/${bisync_prefix}.path2.lst-err"
-    rm -f "$bisync_track" "$BISYNC_DIR/${bisync_prefix}.path2.lst"
+if [ -f "${bisync_track}-err" ] || [ -f "${bisync_track2}-err" ]; then
+    if [ "$DRY_RUN" = true ]; then
+        info "Stale bisync error state present — dry-run leaves it untouched and uses --resync"
+    else
+        info "Stale bisync error state detected — cleaning and forcing --resync"
+        rm -f "${bisync_track}-err" "${bisync_track2}-err"
+        rm -f "$bisync_track" "$bisync_track2"
+    fi
     needs_resync=true
 fi
 
-BISYNC_ARGS=("$SYNC_LOCAL" "$SYNC_REMOTE" $RCLONE_OPTS "--stats-one-line" "--stats" "5s")
-if [ "$needs_resync" = true ] || [ ! -f "$bisync_track" ] || [ ! -f "$bisync_track2" ]; then
-    info "No valid tracking state — using --resync"
-    BISYNC_ARGS+=("--resync")
-else
-    info "Tracking state found — running incremental bisync"
-fi
-
 job1_rc=0
-if [ "$DRY_RUN" = true ]; then
-    BISYNC_ARGS+=("--dry-run")
-    info "DRY-RUN: rclone bisync ${BISYNC_ARGS[*]}"
+if [ "$DRY_RUN" = true ] && { [ "$sync_local_ready" = false ] || [ "$sync_remote_ready" = false ]; }; then
+    info "DRY-RUN: skipping bisync until the local and remote folders exist"
 else
+    BISYNC_ARGS=("$SYNC_LOCAL" "$SYNC_REMOTE" $RCLONE_OPTS "--stats-one-line" "--stats" "5s")
+    if [ "$needs_resync" = true ] || [ ! -f "$bisync_track" ] || [ ! -f "$bisync_track2" ]; then
+        info "No valid tracking state — using --resync"
+        BISYNC_ARGS+=("--resync")
+    else
+        info "Tracking state found — running incremental bisync"
+    fi
+
+    if [ "$DRY_RUN" = true ]; then
+        BISYNC_ARGS+=("--dry-run")
+        info "DRY-RUN: executing rclone bisync"
+    fi
     rclone bisync "${BISYNC_ARGS[@]}" 2>&1 || job1_rc=$?
     if [ "$job1_rc" -ne 0 ]; then
         fail "bisync failed (exit: $job1_rc)"
@@ -240,16 +245,17 @@ echo ""
 job2_rc=0
 if [ ! -d "$UPLOAD_LOCAL" ] || [ -z "$(ls -A "$UPLOAD_LOCAL" 2>/dev/null)" ]; then
     info "Nothing to upload — local folder is empty or does not exist"
+elif [ "$DRY_RUN" = true ] && [ "$upload_remote_ready" = false ]; then
+    info "DRY-RUN: skipping upload until the remote folder exists"
 else
     MOVE_ARGS=("$UPLOAD_LOCAL" "$UPLOAD_REMOTE" $RCLONE_OPTS "--delete-empty-src-dirs" "-P" "--stats-one-line" "--stats" "5s")
     if [ "$DRY_RUN" = true ]; then
         MOVE_ARGS+=("--dry-run")
-        info "DRY-RUN: rclone move ${MOVE_ARGS[*]}"
-    else
-        rclone move "${MOVE_ARGS[@]}" 2>&1 || job2_rc=$?
-        if [ "$job2_rc" -ne 0 ]; then
-            fail "Upload failed (exit: $job2_rc)"
-        fi
+        info "DRY-RUN: executing rclone move"
+    fi
+    rclone move "${MOVE_ARGS[@]}" 2>&1 || job2_rc=$?
+    if [ "$job2_rc" -ne 0 ]; then
+        fail "Upload failed (exit: $job2_rc)"
     fi
 fi
 

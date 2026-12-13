@@ -19,8 +19,9 @@ ifdef::env-github[]
 ++++
 endif::[]
 
-This project provides **four scripts** that turn a simple rclone setup into a
-fully automatic, self-healing sync system:
+This project provides **four scripts** (plus the shared
+`rclone-sync-lib.sh` helper) that turn a simple rclone setup into a fully
+automatic, self-healing sync system:
 
 * **`setup_ryclone.sh`** — interactive sync manager (run it whenever you want)
 * **`setup_ryclone_headless.sh`** — non-interactive wrapper for systemd/launchd
@@ -203,7 +204,8 @@ Change these to match your own folder structure and cloud paths. Run
 `~/.config/rclone-sync/config`, which `setup_ryclone_headless.sh`,
 `sync_now.sh`, and `monitor_ryclone.sh` read. `SYNC_INTERVAL` can also be
 supplied as an environment variable, e.g. `SYNC_INTERVAL=30min bash
-setup_ryclone.sh`.
+setup_ryclone.sh`. Keep `rclone-sync-lib.sh` next to the scripts; they source
+it for the shared config/cache-name helpers.
 
 === How It Handles `--resync`
 
@@ -328,8 +330,15 @@ active. The monitor reads the saved remote, paths, and log location from
 == Autostart
 
 The sync can run **automatically on boot** and **every 2 hours** — no manual
-interaction needed. The headless wrapper retries transient failures up to 3
-times (with a 30 s pause) before reporting a failed run.
+interaction needed. The headless wrapper retries connectivity checks, remote
+directory creation, bisync, and upload up to 3 times (with a 30 s pause)
+before reporting a failed run.
+
+User units cannot reliably depend on the system `network-online.target`, so
+the wrapper retries the connectivity/mkdir checks itself. If the network is
+still unavailable after the retry window, the next timer run happens in 2
+hours; increase `RCLONE_SYNC_RETRIES`/`RCLONE_SYNC_RETRY_DELAY` (or the timer's
+`OnBootSec`) if boot-time networking is slower than that.
 
 === Linux — systemd
 
@@ -463,7 +472,14 @@ bash sync_now.sh --dry-run
 
 On the first run, or after a stale bisync error state, it automatically adds
 `--resync`. Later runs are incremental. The exit code is non-zero if either
-job failed, and `--dry-run` always exits 0.
+job failed.
+
+`--dry-run` passes `--dry-run` to the real `rclone bisync`/`rclone move`
+commands, so the transfer and conflict plan is shown without changing files.
+It does not create missing local/remote folders or delete stale `.lst-err`
+state; if a job's folders do not exist yet, that job is skipped with a note.
+The exit code is non-zero if an executed dry-run job fails. rclone may leave
+temporary `.lst-dry` listings in its cache directory.
 
 Job 1 is bidirectional `bisync`; Job 2 is `move`, so files placed in the
 upload folder are deleted locally after a successful upload.
@@ -484,10 +500,11 @@ bash Program_Setups/RClone/tests/run_tests.sh
 It covers:
 
 * first-run `--resync` and incremental bisync
-* stale bisync error-state recovery
+* stale bisync error-state recovery and preservation of valid state on retry
 * invalid / multiple / saved remote handling
-* dry-run behavior and upload-and-delete
-* failure exit codes and retry exhaustion
+* dry-run executes rclone with `--dry-run` and avoids folder/state side effects
+* upload-and-delete, failure exit codes, and retry exhaustion
+* connectivity and upload retries
 * systemd timer generation (`2h`, no `Restart=`), remote persistence
 * monitor snapshots and resilience when rclone calls fail
 

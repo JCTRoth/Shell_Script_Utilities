@@ -9,7 +9,11 @@ set -euo pipefail
 
 REFRESH_INTERVAL=2  # seconds between refreshes
 ONCE=false
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 CONFIG_FILE="$HOME/.config/rclone-sync/config"
+
+# shellcheck source=rclone-sync-lib.sh
+. "$SCRIPT_DIR/rclone-sync-lib.sh"
 
 usage() {
     cat <<'EOF'
@@ -29,13 +33,6 @@ esac
 # ------------------------------------------------------------------------------
 # Read the runtime configuration written by setup_ryclone.sh
 # ------------------------------------------------------------------------------
-config_value() {
-    local key="$1"
-    if [ -f "$CONFIG_FILE" ]; then
-        grep -m1 "^${key}=" "$CONFIG_FILE" 2>/dev/null | cut -d= -f2- || true
-    fi
-}
-
 SYNC_LOCAL_DIR="$HOME/00_Sync"
 UPLOAD_LOCAL_DIR="$HOME/00_Upload_Images"
 SYNC_REMOTE_PATH="00_Sync"

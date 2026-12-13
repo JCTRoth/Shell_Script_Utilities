@@ -23,6 +23,9 @@ UPLOAD_REMOTE_PATH="00_Upload_Images"
 CONFIG_DIR="$HOME/.config/rclone-sync"
 CONFIG_FILE="$CONFIG_DIR/config"
 
+# shellcheck source=rclone-sync-lib.sh
+. "$SCRIPT_DIR/rclone-sync-lib.sh"
+
 # Log file for the monitor script – deliberately outside ~/00_Sync so a
 # failure log is not itself synchronised to the cloud.
 LOG_FILE="$HOME/.rclone_sync.log"
@@ -55,24 +58,6 @@ save_config() {
         printf 'upload_remote_path=%s\n' "$UPLOAD_REMOTE_PATH"
         printf 'log_file=%s\n' "$LOG_FILE"
     } > "$CONFIG_FILE"
-}
-
-# Helper: return rclone's cache directory (respects platform and --cache-dir).
-rclone_cache_dir() {
-    local dir
-    dir=$(rclone config paths 2>/dev/null | sed -n 's/^Cache dir:[[:space:]]*//p' | head -1 || true)
-    if [ -z "$dir" ]; then
-        dir="${XDG_CACHE_HOME:-$HOME/.cache}/rclone"
-    fi
-    printf '%s' "$dir"
-}
-
-# Helper: reproduce rclone's bisync session-name normalization.
-session_component() {
-    printf '%s' "$1" \
-        | sed 's|^[/\\]*||; s|[/\\]*$||' \
-        | sed 's/[[:space:]\\/:?*]/_/g' \
-        | sed 's/{[^}]*}//'
 }
 
 # Helper: run an rclone command with live output.
@@ -110,7 +95,9 @@ setup_sync_timer() {
     # Create systemd user directory if needed
     mkdir -p "$service_dir"
 
-    # Create service file
+    # Create service file. User units cannot rely on the system
+    # network-online.target, so connectivity is retried in the headless
+    # wrapper instead of using After=/Wants= here.
     cat > "$service_file" << EOF
 [Unit]
 Description=Rclone Sync Service
@@ -432,11 +419,11 @@ bisync_track2="$BISYNC_DIR/${bisync_prefix}.path2.lst"
 
 # Auto-resolve stale state from previous crashes
 needs_resync=false
-if [ -f "${bisync_track}-err" ]; then
+if [ -f "${bisync_track}-err" ] || [ -f "${bisync_track2}-err" ]; then
     echo "   ! Stale bisync error state detected – cleaning and forcing --resync"
     rm -f "$BISYNC_DIR/${bisync_prefix}.path1.lst-err" \
           "$BISYNC_DIR/${bisync_prefix}.path2.lst-err"
-    rm -f "$bisync_track" "$BISYNC_DIR/${bisync_prefix}.path2.lst"
+    rm -f "$bisync_track" "$bisync_track2"
     needs_resync=true
 fi
 

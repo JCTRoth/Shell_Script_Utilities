@@ -3,13 +3,17 @@
 # Non-interactive wrapper for setup_ryclone.sh (used by systemd / launchd)
 # - Skips interactive prompts (uses the saved remote, else the first remote)
 # - Retries transient failures up to RCLONE_SYNC_RETRIES times
-# - Writes to the log file only when a job ultimately fails
+# - Writes rclone output and diagnostics to the log file only on failure
 # ==============================================================================
 
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 CONFIG_FILE="$HOME/.config/rclone-sync/config"
 LOG_FILE="$HOME/.rclone_sync.log"
+
+# shellcheck source=rclone-sync-lib.sh
+. "$SCRIPT_DIR/rclone-sync-lib.sh"
 
 RETRIES="${RCLONE_SYNC_RETRIES:-3}"
 RETRY_DELAY="${RCLONE_SYNC_RETRY_DELAY:-30}"
@@ -18,14 +22,27 @@ case "$RETRY_DELAY" in ''|*[!0-9]*) RETRY_DELAY=30 ;; esac
 
 RCLONE_OPTS="--transfers 4 --low-level-retries 10"
 
+BISYNC_OUT=$(mktemp "${TMPDIR:-/tmp}/rclone-bisync.XXXXXX")
+MOVE_OUT=$(mktemp "${TMPDIR:-/tmp}/rclone-move.XXXXXX")
+cleanup() { rm -f "$BISYNC_OUT" "$MOVE_OUT"; }
+trap cleanup EXIT
+
 OUTPUT=()
 log() { OUTPUT+=("$*"); }
 timestamp() { date "+%Y-%m-%d %H:%M:%S"; }
 
 flush_log() {
-    if [ "${#OUTPUT[@]}" -gt 0 ]; then
+    if [ "${#OUTPUT[@]}" -gt 0 ] || [ -s "$BISYNC_OUT" ] || [ -s "$MOVE_OUT" ]; then
         mkdir -p "$(dirname "$LOG_FILE")"
-        printf '%s\n' "${OUTPUT[@]}" >> "$LOG_FILE"
+        if [ "${#OUTPUT[@]}" -gt 0 ]; then
+            printf '%s\n' "${OUTPUT[@]}" >> "$LOG_FILE"
+        fi
+        if [ -s "$BISYNC_OUT" ]; then
+            { printf '%s\n' "--- bisync output ---"; cat "$BISYNC_OUT"; } >> "$LOG_FILE"
+        fi
+        if [ -s "$MOVE_OUT" ]; then
+            { printf '%s\n' "--- move output ---"; cat "$MOVE_OUT"; } >> "$LOG_FILE"
+        fi
     fi
 }
 
@@ -35,27 +52,23 @@ die() {
     exit 1
 }
 
-config_value() {
-    local key="$1"
-    if [ -f "$CONFIG_FILE" ]; then
-        grep -m1 "^${key}=" "$CONFIG_FILE" 2>/dev/null | cut -d= -f2- || true
-    fi
-}
-
-rclone_cache_dir() {
-    local dir
-    dir=$(rclone config paths 2>/dev/null | sed -n 's/^Cache dir:[[:space:]]*//p' | head -1 || true)
-    if [ -z "$dir" ]; then
-        dir="${XDG_CACHE_HOME:-$HOME/.cache}/rclone"
-    fi
-    printf '%s' "$dir"
-}
-
-session_component() {
-    printf '%s' "$1" \
-        | sed 's|^[/\\]*||; s|[/\\]*$||' \
-        | sed 's/[[:space:]\\/:?*]/_/g' \
-        | sed 's/{[^}]*}//'
+run_with_retries() {
+    local description="$1"
+    shift
+    local attempt=1 rc=0
+    while [ "$attempt" -le "$RETRIES" ]; do
+        rc=0
+        "$@" || rc=$?
+        if [ "$rc" -eq 0 ]; then
+            return 0
+        fi
+        log "  ✗ $description failed (attempt $attempt/$RETRIES, exit $rc)"
+        attempt=$((attempt + 1))
+        if [ "$attempt" -le "$RETRIES" ] && [ "$RETRY_DELAY" -gt 0 ]; then
+            sleep "$RETRY_DELAY"
+        fi
+    done
+    return "$rc"
 }
 
 # Load paths from the config written by setup_ryclone.sh, if present.
@@ -116,16 +129,16 @@ for dir in "$SYNC_LOCAL" "$UPLOAD_LOCAL"; do
     fi
 done
 
-# 5. Connection test
-if ! rclone lsd "$REMOTE:" &> /dev/null; then
-    die "Read access FAILED – remote unreachable"
+# 5. Connection test (retried: covers the boot/network race)
+if ! run_with_retries "Connectivity check" rclone lsd "$REMOTE:" >/dev/null 2>&1; then
+    die "Read access FAILED – remote unreachable after $RETRIES attempts"
 fi
 
 # 6. Check remote folders
 for path in "$SYNC_REMOTE_PATH" "$UPLOAD_REMOTE_PATH"; do
     full="$REMOTE:$path"
     if ! rclone lsf "$full" &> /dev/null; then
-        if ! rclone mkdir "$full"; then
+        if ! run_with_retries "Create remote directory $full" rclone mkdir "$full" >/dev/null 2>&1; then
             die "Cannot create remote directory: $full"
         fi
     fi
@@ -140,27 +153,31 @@ bisync_track="$BISYNC_DIR/${bisync_prefix}.path1.lst"
 bisync_track2="$BISYNC_DIR/${bisync_prefix}.path2.lst"
 
 needs_resync=false
-if [ -f "${bisync_track}-err" ]; then
-    log "  Cleaning stale bisync error state – will use --resync"
-    rm -f "$BISYNC_DIR/${bisync_prefix}.path1.lst-err" \
-          "$BISYNC_DIR/${bisync_prefix}.path2.lst-err"
-    rm -f "$bisync_track" "$BISYNC_DIR/${bisync_prefix}.path2.lst"
-    needs_resync=true
-fi
 
-# 8. Bisync with retries. After a failed attempt the tracking state is
-#    discarded and the retry uses --resync, matching rclone's documented
-#    recovery path for aborted bisync runs.
+prepare_bisync_error_state() {
+    if [ -f "${bisync_track}-err" ] || [ -f "${bisync_track2}-err" ]; then
+        log "  Cleaning bisync error state – will use --resync"
+        rm -f "${bisync_track}-err" "${bisync_track2}-err"
+        rm -f "$bisync_track" "$bisync_track2"
+        needs_resync=true
+    fi
+}
+
+# 8. Bisync with retries. Valid tracking state is kept across a transient
+#    failure; state is discarded only when rclone marks it erroneous (-err)
+#    or when one of the listing files is missing.
 job1_rc=1
 attempt=1
 while [ "$attempt" -le "$RETRIES" ]; do
+    prepare_bisync_error_state
+
     bisync_args=("$SYNC_LOCAL" "$SYNC_REMOTE" $RCLONE_OPTS "--stats-one-line" "--stats" "5s")
     if [ "$needs_resync" = true ] || [ ! -f "$bisync_track" ] || [ ! -f "$bisync_track2" ]; then
         bisync_args+=("--resync")
     fi
 
     rc=0
-    rclone bisync "${bisync_args[@]}" 2>&1 || rc=$?
+    rclone bisync "${bisync_args[@]}" >>"$BISYNC_OUT" 2>&1 || rc=$?
     if [ "$rc" -eq 0 ]; then
         job1_rc=0
         break
@@ -168,11 +185,6 @@ while [ "$attempt" -le "$RETRIES" ]; do
 
     job1_rc=$rc
     log "  ✗ Bisync failed (attempt $attempt/$RETRIES, exit $rc)"
-    rm -f "$bisync_track" \
-          "$BISYNC_DIR/${bisync_prefix}.path2.lst" \
-          "$BISYNC_DIR/${bisync_prefix}.path1.lst-err" \
-          "$BISYNC_DIR/${bisync_prefix}.path2.lst-err"
-    needs_resync=true
     attempt=$((attempt + 1))
     if [ "$attempt" -le "$RETRIES" ] && [ "$RETRY_DELAY" -gt 0 ]; then
         sleep "$RETRY_DELAY"
@@ -183,23 +195,8 @@ done
 job2_rc=0
 UPLOAD_FILES=$(ls -A "$UPLOAD_LOCAL" 2>/dev/null || true)
 if [ -n "$UPLOAD_FILES" ]; then
-    attempt=1
-    while [ "$attempt" -le "$RETRIES" ]; do
-        rc=0
-        rclone move "$UPLOAD_LOCAL" "$UPLOAD_REMOTE" $RCLONE_OPTS \
-            --delete-empty-src-dirs -P --stats-one-line --stats 5s 2>&1 || rc=$?
-        if [ "$rc" -eq 0 ]; then
-            job2_rc=0
-            break
-        fi
-
-        job2_rc=$rc
-        log "  ✗ Upload failed (attempt $attempt/$RETRIES, exit $rc)"
-        attempt=$((attempt + 1))
-        if [ "$attempt" -le "$RETRIES" ] && [ "$RETRY_DELAY" -gt 0 ]; then
-            sleep "$RETRY_DELAY"
-        fi
-    done
+    run_with_retries "Upload" rclone move "$UPLOAD_LOCAL" "$UPLOAD_REMOTE" $RCLONE_OPTS \
+        --delete-empty-src-dirs -P --stats-one-line --stats 5s >>"$MOVE_OUT" 2>&1 || job2_rc=$?
 fi
 
 # 10. Write the log file only on failure

@@ -44,6 +44,12 @@ session_component() {
         | sed 's/{[^}]*}//'
 }
 
+bisync_base() {
+    local local_path="$1" target="$2"
+    printf '%s/.cache/rclone/bisync/%s..%s' \
+        "$HOME" "$(session_component "$local_path")" "$(session_component "$target")"
+}
+
 list_dir() {
     local dir="$1" files_only="$2" dirs_only="$3" entry name
     for entry in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
@@ -88,6 +94,10 @@ case "$cmd" in
         fi
         ;;
     lsd)
+        if fail_for lsd "${FAKE_RCLONE_LSD_FAIL_TIMES:-0}"; then
+            echo "simulated lsd failure" >&2
+            exit 1
+        fi
         if [ "${FAKE_RCLONE_FAIL_LSD:-0}" = 1 ]; then
             echo "simulated lsd failure" >&2
             exit 1
@@ -127,6 +137,10 @@ case "$cmd" in
         ;;
     mkdir)
         target="${1:-}"
+        if fail_for mkdir "${FAKE_RCLONE_MKDIR_FAIL_TIMES:-0}"; then
+            echo "simulated mkdir failure" >&2
+            exit 1
+        fi
         dir=$(remote_dir "$target")
         mkdir -p "$dir"
         ;;
@@ -169,24 +183,30 @@ case "$cmd" in
         for arg in "$@"; do
             [ "$arg" = "--dry-run" ] && dry=true
         done
+        base=$(bisync_base "$local_path" "$target")
         if fail_for bisync "${FAKE_RCLONE_BISYNC_FAIL_TIMES:-0}"; then
+            if [ "${FAKE_RCLONE_BISYNC_ERR_ON_FAIL:-0}" = 1 ]; then
+                mkdir -p "$(dirname "$base")"
+                : > "${base}.path1.lst-err"
+                : > "${base}.path2.lst-err"
+            fi
             echo "simulated bisync failure" >&2
             exit 1
         fi
         if [ "$dry" = true ]; then
             exit 0
         fi
+        if [ "${FAKE_RCLONE_NOISY:-0}" = 1 ]; then
+            echo "fake bisync stats"
+        fi
         dir=$(remote_dir "$target")
         mkdir -p "$dir"
         if [ -d "$local_path" ]; then
             cp -a "$local_path/." "$dir/"
         fi
-        track_dir="$HOME/.cache/rclone/bisync"
-        mkdir -p "$track_dir"
-        safe_local=$(session_component "$local_path")
-        safe_remote=$(session_component "$target")
-        : > "$track_dir/${safe_local}..${safe_remote}.path1.lst"
-        : > "$track_dir/${safe_local}..${safe_remote}.path2.lst"
+        mkdir -p "$(dirname "$base")"
+        : > "${base}.path1.lst"
+        : > "${base}.path2.lst"
         ;;
     move)
         local_path="${1:-}"
@@ -202,6 +222,9 @@ case "$cmd" in
         fi
         if [ "$dry" = true ]; then
             exit 0
+        fi
+        if [ "${FAKE_RCLONE_NOISY:-0}" = 1 ]; then
+            echo "fake move stats"
         fi
         dir=$(remote_dir "$target")
         mkdir -p "$dir"
