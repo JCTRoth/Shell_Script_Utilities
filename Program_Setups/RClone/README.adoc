@@ -1,6 +1,6 @@
 = Rclone Sync Manager
-:author: setup_ryclone.sh & monitor_ryclone.sh
-:revdate: 2026-07-25
+:author: setup_ryclone.sh, setup_ryclone_headless.sh, sync_now.sh & monitor_ryclone.sh
+:revdate: 2026-12-13
 :source-highlighter: bash
 :toc: left
 :toclevels: 1
@@ -19,12 +19,13 @@ ifdef::env-github[]
 ++++
 endif::[]
 
-This project provides **two scripts** that turn a simple rclone setup into a
+This project provides **four scripts** that turn a simple rclone setup into a
 fully automatic, self-healing sync system:
 
 * **`setup_ryclone.sh`** — interactive sync manager (run it whenever you want)
-* **`monitor_ryclone.sh`** — live dashboard (watch syncs in real time)
 * **`setup_ryclone_headless.sh`** — non-interactive wrapper for systemd/launchd
+* **`sync_now.sh`** — run the same sync immediately, optionally as a dry run
+* **`monitor_ryclone.sh`** — live dashboard (watch syncs in real time)
 
 No GUI, no bloat, no dependencies beyond `rclone` and `bash`.
 
@@ -76,11 +77,17 @@ The two sync strategies cover completely different needs:
 | ⚠️ flagged for manual resolution
 |===
 
-rclone remembers the sync state in a **tracking file**
-(`~/.cache/rclone/bisync/`), so only the differences are transferred each time.
+rclone remembers the sync state in a **tracking file** in its cache directory
+(typically `~/.cache/rclone/bisync/` on Linux and
+`~/Library/Caches/rclone/bisync/` on macOS), so only the differences are
+transferred each time.
 
 **Use case:**  Working directories, code repos, shared document folders —
 anywhere you make changes from multiple devices.
+
+NOTE: rclone still labels `bisync` experimental. Conflicts are not merged; the
+scripts force `--resync` after a critical error, but review the output when a
+sync reports one.
 
 === One-Way Upload — `move`
 
@@ -100,62 +107,78 @@ downloads — data that should be archived remotely and not clutter your disk.
 [source,bash]
 ----
 # 1. Clone / enter the project
-cd ~/00_Sync
+cd /path/to/Shell_Script_Utilities/Program_Setups/RClone
 
 # 2. Run the interactive sync
 bash setup_ryclone.sh
 
-# 3. In a second terminal, watch what's happening
+# 3. Or run one sync directly (--dry-run previews without transferring)
+bash sync_now.sh --dry-run
+
+# 4. In a second terminal, watch what's happening
 bash monitor_ryclone.sh
 ----
 
 That's it. The script will pick your configured rclone remote, create local
-and remote folders if needed, and start syncing.
+and remote folders if needed, and start syncing. The selected remote and paths
+are saved in `~/.config/rclone-sync/config` so the headless script, `sync_now.sh`,
+and the monitor all use the same configuration.
 
 If you want it to run **automatically from now on**:
 
 [source,bash]
 ----
-# On Linux (systemd) — already installed
+# On Linux (systemd) — installed by setup_ryclone.sh
 systemctl --user status rclone-sync.timer
 
-# On macOS (launchd)
+# On macOS (launchd) — edit the /Users/... paths in the plist first
 cp rclone-sync.plist ~/Library/LaunchAgents/
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/rclone-sync.plist
 ----
 
 
 [[setup-script]]
-== Script 1: setup_ryclone.sh
+== setup_ryclone.sh
 
 === What It Does
 
 |===
 | Step | What happens
 
-| `[1/4] Checking Rclone`
+| `[1/6] Checking Rclone`
 | Verifies rclone is installed and supports `bisync`. Exits with a helpful
   message if not.
 
-| `[2/4] Selecting Remote`
+| `[2/6] Selecting Remote`
 | Reads all remotes from `rclone listremotes`. If there's only one, it's
   auto-selected. If multiple, you pick from a list — or press `N` to add a
-  new one via `rclone config`.
+  new one via `rclone config`. The choice is saved for the other scripts.
 
-| `[3/4] Checking Folders`
+| `[3/6] Testing Connection`
+| Verifies read and write access with a temporary file, then shows quota
+  information when the remote supports it. On failure it offers edit / retry /
+  quit.
+
+| `[4/6] Checking Folders`
 | Creates local directories if missing, creates remote directories if they
   don't exist yet. Shows file/folder counts for each.
 
-| `[4/4] Executing Sync Jobs`
+| `[5/6] Executing Sync Jobs`
 | Runs `bisync` for the first folder, then `move` for the second. Results
-  are logged and displayed in a summary box.
+  are displayed in a summary box; failures are recorded in
+  `~/.rclone_sync.log`.
+
+| `[6/6] Setting Up Automatic Sync`
+| Writes the systemd user service and timer on Linux and enables it. On macOS
+  it prints the launchd installation commands instead.
 |===
 
 === Usage
 
 [source,bash]
 ----
-cd ~/00_Sync && bash setup_ryclone.sh
+cd /path/to/Shell_Script_Utilities/Program_Setups/RClone
+bash setup_ryclone.sh
 ----
 
 === Configuration
@@ -169,9 +192,18 @@ SYNC_LOCAL="$BASE_DIR/00_Sync"               # → two-way bisync
 UPLOAD_LOCAL="$BASE_DIR/00_Upload_Images"     # → one-way upload + delete
 SYNC_REMOTE_PATH="00_Sync"
 UPLOAD_REMOTE_PATH="00_Upload_Images"
+
+CONFIG_DIR="$HOME/.config/rclone-sync"        # saved remote + paths
+LOG_FILE="$HOME/.rclone_sync.log"            # failure log (outside the sync)
+SYNC_INTERVAL="2h"                           # systemd timer interval
 ----
 
-Change these to match your own folder structure and cloud paths.
+Change these to match your own folder structure and cloud paths. Run
+`setup_ryclone.sh` once after changing them: it writes the effective values to
+`~/.config/rclone-sync/config`, which `setup_ryclone_headless.sh`,
+`sync_now.sh`, and `monitor_ryclone.sh` read. `SYNC_INTERVAL` can also be
+supplied as an environment variable, e.g. `SYNC_INTERVAL=30min bash
+setup_ryclone.sh`.
 
 === How It Handles `--resync`
 
@@ -189,13 +221,24 @@ about it.
 ║           RCLONE SYNC MANAGER                               ║
 ╚══════════════════════════════════════════════════════════════╝
 
-=== [1/4] Checking Rclone ===
+=== [1/6] Checking Rclone ===
 ✓ Rclone ready (bisync supported)
 
-=== [2/4] Selecting Remote ===
+=== [2/6] Selecting Remote ===
 ✓ Auto-selected remote: YandexDisk
 
-=== [3/4] Checking Folders ===
+=== [3/6] Testing Connection ===
+   [1/2] Read access ... OK
+   [2/2] Write access ... OK
+
+   Quota info:
+     Total:   410 GiB
+     Used:    90.846 GiB
+     Free:    319.154 GiB
+
+   ✓ Connection OK (read + write verified)
+
+=== [4/6] Checking Folders ===
 Local:
   ✓ /home/jonas/00_Sync  (7 files, 1 folders)
   ✓ /home/jonas/00_Upload_Images  (0 files, 0 folders)
@@ -203,7 +246,7 @@ Remote:
   ✓ Remote exists: YandexDisk:00_Sync
   ✓ Remote exists: YandexDisk:00_Upload_Images
 
-=== [4/4] Executing Sync Jobs ===
+=== [5/6] Executing Sync Jobs ===
 
 ▶ Job 1: Bidirectional Sync
    Local:  /home/jonas/00_Sync
@@ -217,12 +260,16 @@ Remote:
 
    Local folder empty. Nothing to upload.
 
-All operations completed!
+=== [6/6] Setting Up Automatic Sync ===
+   Setting up automatic sync every 2h...
+   ✓ Timer active – sync will run every 2h
+
+✅ All operations completed!
 ----
 
 
 [[monitor-script]]
-== Script 2: monitor_ryclone.sh
+== monitor_ryclone.sh
 
 === What It Shows
 
@@ -230,7 +277,7 @@ A live terminal dashboard that refreshes every 2 seconds:
 
 ```
 ╔══════════════════════════════════════════════════════════════╗
-║  RCLONE SYNC MONITOR  2026-07-25 15:31:01                   ║
+║  RCLONE SYNC MONITOR  2026-12-13 15:31:01                   ║
 ╚══════════════════════════════════════════════════════════════╝
 
 ─── Active Jobs ─────────────────────────────────────────────
@@ -248,9 +295,14 @@ A live terminal dashboard that refreshes every 2 seconds:
   YandexDisk:00_Upload_Images    3 items
 
 ─── Recent Activity ───────────────────────────────────────────
-  [2026-07-25 15:33:50] SYNC RUN STARTED (remote: YandexDisk)
-  [2026-07-25 15:33:50] ▶ START: bisync YandexDisk:00_Sync
-  [2026-07-25 15:33:58] ⏹ END: bisync YandexDisk:00_Sync (exit code: 0)
+  ═══════════════════════════════════════════════════════════════
+    RCLONE SYNC (automatic – systemd / launchd)
+    2026-12-13 15:33:50
+  ═══════════════════════════════════════════════════════════════
+  ✓ Rclone found: rclone v1.67.0
+  ✓ Remote (saved): YandexDisk
+  ✗ Bisync failed (attempt 1/3, exit 1)
+  ⚠️  Errors: bisync=1  move=0
 
   Press Ctrl+C to stop monitoring (refreshes every 2s)
 ```
@@ -259,22 +311,29 @@ A live terminal dashboard that refreshes every 2 seconds:
 
 [source,bash]
 ----
-cd ~/00_Sync && bash monitor_ryclone.sh
+# Live refresh
+bash monitor_ryclone.sh
+
+# One snapshot (useful in scripts and tests)
+bash monitor_ryclone.sh --once
 ----
 
-Exit with `Ctrl+C`. Run it in a second terminal while the sync is active.
+Exit the live view with `Ctrl+C`. Run it in a second terminal while a sync is
+active. The monitor reads the saved remote, paths, and log location from
+`~/.config/rclone-sync/config`; if rclone cannot reach the remote it shows
+`quota unavailable` instead of exiting.
 
 
 [[autostart]]
 == Autostart
 
 The sync can run **automatically on boot** and **every 2 hours** — no manual
-interaction needed. If it fails (network issue, API timeout) it auto-retries
-up to 3 times.
+interaction needed. The headless wrapper retries transient failures up to 3
+times (with a 30 s pause) before reporting a failed run.
 
-=== Linux — systemd (installed ✓)
+=== Linux — systemd
 
-The systemd timer is already active:
+`setup_ryclone.sh` installs and starts the systemd user timer:
 
 [source,bash]
 ----
@@ -294,15 +353,25 @@ Configuration:
 | File | Purpose
 
 | `~/.config/systemd/user/rclone-sync.service`
-| The service — runs `setup_ryclone_headless.sh` once.
-  `Restart=on-failure` with `RestartSec=30`, gives up after 3 failures in
-  10 minutes.
+| The service — runs `setup_ryclone_headless.sh` once. Retries are handled
+  inside the script (`RCLONE_SYNC_RETRIES`, default 3; delay via
+  `RCLONE_SYNC_RETRY_DELAY`, default 30 s), so the service itself has no
+  `Restart=`.
 
 | `~/.config/systemd/user/rclone-sync.timer`
 | The trigger — fires 2 minutes after boot and every 2 hours thereafter.
 |===
 
 ==== Changing the interval
+
+Rerun the setup script with an override:
+
+[source,bash]
+----
+SYNC_INTERVAL=30min bash setup_ryclone.sh
+----
+
+Or edit the timer directly:
 
 [source,bash]
 ----
@@ -326,8 +395,10 @@ systemctl --user disable --now rclone-sync.timer
 
 === macOS — launchd
 
-A ready-made `.plist` is included: `rclone-sync.plist`. It runs the headless
-script on boot and every 2 hours, with background priority and low I/O impact.
+A ready-made `.plist` is included: `rclone-sync.plist`. Edit its
+`/Users/jonas/00_Sync/setup_ryclone_headless.sh` and `/Users/jonas` paths to
+match your account first. It runs the headless script on boot and every 2
+hours, with background priority and low I/O impact.
 
 [source,bash]
 ----
@@ -356,7 +427,7 @@ The plist:
 [[flags]]
 == Optimization Flags
 
-Both scripts pass these flags to rclone for production reliability:
+All scripts pass these flags to rclone for production reliability:
 
 |===
 | Flag | Effect
@@ -371,12 +442,65 @@ Both scripts pass these flags to rclone for production reliability:
 |===
 
 
+[[sync-now]]
+== sync_now.sh
+
+Runs both jobs immediately, without prompts or systemd changes. It uses the
+same folder layout, the same saved remote, and the same `rclone bisync` /
+`rclone move` behavior as the other scripts.
+
+[source,bash]
+----
+# Use the saved remote (or the first configured one)
+bash sync_now.sh
+
+# Use a specific remote
+bash sync_now.sh YandexDisk
+
+# Preview both jobs without transferring anything
+bash sync_now.sh --dry-run
+----
+
+On the first run, or after a stale bisync error state, it automatically adds
+`--resync`. Later runs are incremental. The exit code is non-zero if either
+job failed, and `--dry-run` always exits 0.
+
+Job 1 is bidirectional `bisync`; Job 2 is `move`, so files placed in the
+upload folder are deleted locally after a successful upload.
+
+
+[[tests]]
+== Tests
+
+The test suite runs the real scripts against fake `rclone` and `systemctl`
+executables, so it needs no network, credentials, systemd session, or installed
+rclone:
+
+[source,bash]
+----
+bash Program_Setups/RClone/tests/run_tests.sh
+----
+
+It covers:
+
+* first-run `--resync` and incremental bisync
+* stale bisync error-state recovery
+* invalid / multiple / saved remote handling
+* dry-run behavior and upload-and-delete
+* failure exit codes and retry exhaustion
+* systemd timer generation (`2h`, no `Restart=`), remote persistence
+* monitor snapshots and resilience when rclone calls fail
+
+The fake executables live in `tests/fake_bin`; see `tests/run_tests.sh` for the
+sandbox setup and assertions.
+
+
 [[faq]]
 == FAQ & Troubleshooting
 
 === Bisync fails with "directory not found"
 
-The remote directory doesn't exist. Step `[3/4]` in the script creates it
+The remote directory doesn't exist. Step `[4/6]` in the script creates it
 automatically via `rclone mkdir`. If you see this error, the script version
 might be outdated — run the latest one.
 
@@ -390,6 +514,7 @@ If that doesn't help:
 
 [source,bash]
 ----
+# Linux path; use `rclone config paths` on macOS
 rm -rf ~/.cache/rclone/bisync/
 bash setup_ryclone.sh
 ----
@@ -402,20 +527,21 @@ interrupted:
 
 [source,bash]
 ----
+# Linux path; use `rclone config paths` on macOS
 rm -f ~/.cache/rclone/bisync/home_jonas_00_Sync..YandexDisk_00_Sync.lck
 ----
 
 === No rclone output shown in the terminal
 
-Both scripts redirect rclone's output through a temporary file instead of a
-pipe. This lets rclone detect a real terminal and show its progress display
-normally. If you still see nothing, update rclone (bisync progress was added
-in version 1.58).
+The interactive scripts print rclone's output directly. Scheduled runs stay
+quiet on success and append diagnostics to `~/.rclone_sync.log` only when a
+job fails. If the interactive script still shows nothing, update rclone
+(bisync progress was added in version 1.58).
 
-=== macOS: "mapfile: command not found"
+=== macOS: default bash is old
 
-The default bash on macOS is version 3.2 — it doesn't have `mapfile`.
-Install a modern bash via Homebrew:
+The scripts avoid `mapfile`, so they run with the default `/bin/bash` (3.2) on
+macOS. A current bash from Homebrew still works and is recommended:
 
 [source,bash]
 ----

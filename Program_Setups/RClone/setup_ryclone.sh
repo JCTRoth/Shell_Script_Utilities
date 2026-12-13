@@ -8,6 +8,7 @@ set -euo pipefail
 # CONFIGURATION
 # ==============================================================================
 BASE_DIR="$HOME"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
 # Local folders
 SYNC_LOCAL="$BASE_DIR/00_Sync"
@@ -17,8 +18,17 @@ UPLOAD_LOCAL="$BASE_DIR/00_Upload_Images"
 SYNC_REMOTE_PATH="00_Sync"
 UPLOAD_REMOTE_PATH="00_Upload_Images"
 
-# Log file for the monitor script
-LOG_FILE="$HOME/00_Sync/.rclone_sync.log"
+# Shared runtime configuration (read by the headless script, sync_now.sh,
+# and the monitor). Created after a remote has been selected.
+CONFIG_DIR="$HOME/.config/rclone-sync"
+CONFIG_FILE="$CONFIG_DIR/config"
+
+# Log file for the monitor script – deliberately outside ~/00_Sync so a
+# failure log is not itself synchronised to the cloud.
+LOG_FILE="$HOME/.rclone_sync.log"
+
+# How often the systemd timer runs. The launchd plist uses 2 hours (7200s).
+SYNC_INTERVAL="${SYNC_INTERVAL:-2h}"
 
 # Shared rclone optimization flags (applied to all rclone commands)
 # --transfers 4:          4 parallel file transfers
@@ -33,14 +43,41 @@ log_msg() {
     echo "[$ts] $msg" >> "$LOG_FILE"
 }
 
-# Helper: run a command showing live output.
-# Log file is only written on failure (checked after all jobs).
+# Helper: persist the selected remote and paths for the headless script,
+# sync_now.sh, and the monitor.
+save_config() {
+    mkdir -p "$CONFIG_DIR"
+    {
+        printf 'remote=%s\n' "$REMOTE"
+        printf 'sync_local=%s\n' "$SYNC_LOCAL"
+        printf 'upload_local=%s\n' "$UPLOAD_LOCAL"
+        printf 'sync_remote_path=%s\n' "$SYNC_REMOTE_PATH"
+        printf 'upload_remote_path=%s\n' "$UPLOAD_REMOTE_PATH"
+        printf 'log_file=%s\n' "$LOG_FILE"
+    } > "$CONFIG_FILE"
+}
+
+# Helper: return rclone's cache directory (respects platform and --cache-dir).
+rclone_cache_dir() {
+    local dir
+    dir=$(rclone config paths 2>/dev/null | sed -n 's/^Cache dir:[[:space:]]*//p' | head -1 || true)
+    if [ -z "$dir" ]; then
+        dir="${XDG_CACHE_HOME:-$HOME/.cache}/rclone"
+    fi
+    printf '%s' "$dir"
+}
+
+# Helper: reproduce rclone's bisync session-name normalization.
+session_component() {
+    printf '%s' "$1" \
+        | sed 's|^[/\\]*||; s|[/\\]*$||' \
+        | sed 's/[[:space:]\\/:?*]/_/g' \
+        | sed 's/{[^}]*}//'
+}
+
+# Helper: run an rclone command with live output.
 run_and_log() {
-    local label="$1"
-    shift
-    local rc=0
-    "$@" --stats-one-line --stats 5s 2>&1 || rc=$?
-    return "$rc"
+    "$@" --stats-one-line --stats 5s 2>&1
 }
 
 # ==============================================================================
@@ -48,13 +85,18 @@ run_and_log() {
 # ==============================================================================
 
 setup_sync_timer() {
-    local interval="${1:-2min}"
+    local interval="${1:-2h}"
     local script_dir
     script_dir="$(cd "$(dirname "$0")" && pwd)"
     local headless_script="$script_dir/setup_ryclone_headless.sh"
     local service_dir="$HOME/.config/systemd/user"
     local service_file="$service_dir/rclone-sync.service"
     local timer_file="$service_dir/rclone-sync.timer"
+
+    if ! command -v systemctl &> /dev/null; then
+        echo "   ℹ systemctl not found – skipping automatic timer setup"
+        return 0
+    fi
 
     echo "   Setting up automatic sync every $interval..."
 
@@ -72,17 +114,14 @@ setup_sync_timer() {
     cat > "$service_file" << EOF
 [Unit]
 Description=Rclone Sync Service
-After=network-online.target
-Wants=network-online.target
 
 [Service]
 Type=oneshot
+Environment=HOME=%h
 ExecStart=$headless_script
 WorkingDirectory=$script_dir
 StandardOutput=journal
 StandardError=journal
-Restart=on-failure
-RestartSec=30
 EOF
 
     # Create timer file
@@ -91,7 +130,7 @@ EOF
 Description=Run Rclone Sync Every $interval
 
 [Timer]
-OnBootSec=1min
+OnBootSec=2min
 OnUnitActiveSec=$interval
 Persistent=true
 
@@ -132,15 +171,29 @@ check_rclone() {
     echo "✓ Rclone ready (bisync supported)"
 }
 
+load_remotes() {
+    remotes=()
+    local name
+    while IFS= read -r name; do
+        if [ -n "$name" ]; then
+            remotes+=("$name")
+        fi
+    done < <(rclone listremotes 2>/dev/null | sed 's/:$//' || true)
+}
+
 select_remote() {
-    mapfile -t remotes < <(rclone listremotes 2>/dev/null | sed 's/:$//' || true)
-    
+    load_remotes
+
     if [ ${#remotes[@]} -eq 0 ]; then
         echo "No remotes configured. Starting rclone config..."
         rclone config
-        mapfile -t remotes < <(rclone listremotes | sed 's/:$//')
+        load_remotes
+        if [ ${#remotes[@]} -eq 0 ]; then
+            echo "ERROR: still no remotes configured."
+            exit 1
+        fi
     fi
-    
+
     if [ ${#remotes[@]} -eq 1 ]; then
         REMOTE="${remotes[0]}"
         echo "✓ Auto-selected remote: $REMOTE"
@@ -156,8 +209,12 @@ select_remote() {
             read -rp "Select remote [1-${#remotes[@]}] or [N]: " choice
             if [[ "$choice" == [Nn] ]]; then
                 rclone config
-                mapfile -t remotes < <(rclone listremotes | sed 's/:$//')
-                REMOTE="${remotes[-1]}"
+                load_remotes
+                if [ ${#remotes[@]} -eq 0 ]; then
+                    echo "ERROR: still no remotes configured."
+                    exit 1
+                fi
+                REMOTE="${remotes[$((${#remotes[@]} - 1))]}"
                 break
             elif [[ "$choice" =~ ^[0-9]+$ ]] && [ "$choice" -ge 1 ] && [ "$choice" -le ${#remotes[@]} ]; then
                 REMOTE="${remotes[$((choice-1))]}"
@@ -298,9 +355,9 @@ count_remote_items() {
     local path="$1"
     local full="$REMOTE:$path"
     local files dirs
-    files=$(rclone lsf "$full" --max-depth 1 --files-only 2>/dev/null | wc -l || echo 0)
-    dirs=$(rclone lsf "$full" --max-depth 1 --dirs-only 2>/dev/null | wc -l || echo 0)
-    echo "$files files, $dirs folders"
+    files=$(rclone lsf "$full" --max-depth 1 --files-only 2>/dev/null | wc -l | tr -d ' ' || true)
+    dirs=$(rclone lsf "$full" --max-depth 1 --dirs-only 2>/dev/null | wc -l | tr -d ' ' || true)
+    echo "${files:-0} files, ${dirs:-0} folders"
 }
 
 show_tree() {
@@ -315,8 +372,8 @@ show_tree() {
     else
         echo "$items" | sed 's/^/     /'
         local total
-        total=$(rclone lsf "$full" --max-depth 1 2>/dev/null | wc -l)
-        if [ "$total" -gt 15 ]; then
+        total=$(rclone lsf "$full" --max-depth 1 2>/dev/null | wc -l | tr -d ' ' || true)
+        if [ "${total:-0}" -gt 15 ]; then
             echo "     ... and $((total - 15)) more items"
         fi
     fi
@@ -344,6 +401,7 @@ UPLOAD_REMOTE="$REMOTE:$UPLOAD_REMOTE_PATH"
 echo ""
 echo "=== [3/6] Testing Connection ==="
 test_connection
+save_config
 
 echo ""
 echo "=== [4/6] Checking Folders ==="
@@ -363,35 +421,35 @@ echo "▶ Job 1: Bidirectional Sync"
 echo "   Local:  $SYNC_LOCAL"
 echo "   Remote: $SYNC_REMOTE"
 echo ""
-if [ -z "$(ls -A "$SYNC_LOCAL" 2>/dev/null)" ] && [ "$(rclone lsf "$SYNC_REMOTE" 2>/dev/null | wc -l)" -eq 0 ]; then
+
+# Build the bisync tracking file name using rclone's own naming rules
+safe_local=$(session_component "$SYNC_LOCAL")
+safe_remote=$(session_component "$SYNC_REMOTE")
+BISYNC_DIR="$(rclone_cache_dir)/bisync"
+bisync_prefix="${safe_local}..${safe_remote}"
+bisync_track="$BISYNC_DIR/${bisync_prefix}.path1.lst"
+bisync_track2="$BISYNC_DIR/${bisync_prefix}.path2.lst"
+
+# Auto-resolve stale state from previous crashes
+needs_resync=false
+if [ -f "${bisync_track}-err" ]; then
+    echo "   ! Stale bisync error state detected – cleaning and forcing --resync"
+    rm -f "$BISYNC_DIR/${bisync_prefix}.path1.lst-err" \
+          "$BISYNC_DIR/${bisync_prefix}.path2.lst-err"
+    rm -f "$bisync_track" "$BISYNC_DIR/${bisync_prefix}.path2.lst"
+    needs_resync=true
+fi
+
+job1_rc=0
+remote_count=$(rclone lsf "$SYNC_REMOTE" 2>/dev/null | wc -l | tr -d ' ' || true)
+if [ -z "$(ls -A "$SYNC_LOCAL" 2>/dev/null || true)" ] && [ "${remote_count:-0}" -eq 0 ]; then
     echo "   Both sides empty. Skipping bisync."
+elif [ -f "$bisync_track" ] && [ -f "$bisync_track2" ] && [ "$needs_resync" = false ]; then
+    echo "   Tracking state exists – running normal bisync"
+    run_and_log rclone bisync "$SYNC_LOCAL" "$SYNC_REMOTE" $RCLONE_OPTS || job1_rc=$?
 else
-    # Build the bisync tracking file name (rclone convention: / → _, : → _)
-    safe_local=$(echo "$SYNC_LOCAL" | sed 's|[/:]|_|g; s|^_||')
-    safe_remote=$(echo "$SYNC_REMOTE" | sed 's|[/:]|_|g')
-    BISYNC_DIR="$HOME/.cache/rclone/bisync"
-    bisync_prefix="${safe_local}..${safe_remote}"
-    bisync_track="$BISYNC_DIR/${bisync_prefix}.path1.lst"
-
-    # Auto-resolve stale locks from previous crashes
-    needs_resync=false
-    if [ -f "${bisync_track}-err" ]; then
-        echo "   ! Stale bisync lock detected – cleaning and forcing --resync"
-        rm -f "$BISYNC_DIR/${bisync_prefix}.path1.lst-err" \
-              "$BISYNC_DIR/${bisync_prefix}.path2.lst-err"
-        rm -f "$bisync_track" "$BISYNC_DIR/${bisync_prefix}.path2.lst"
-        needs_resync=true
-    fi
-
-    if [ -f "$bisync_track" ] && [ "$needs_resync" = false ]; then
-        echo "   Tracking state exists – running normal bisync"
-        run_and_log "bisync $SYNC_REMOTE" rclone bisync "$SYNC_LOCAL" "$SYNC_REMOTE" $RCLONE_OPTS
-        job1_rc=$?
-    else
-        echo "   No tracking state – using --resync for initial sync"
-        run_and_log "bisync $SYNC_REMOTE (resync)" rclone bisync "$SYNC_LOCAL" "$SYNC_REMOTE" $RCLONE_OPTS --resync
-        job1_rc=$?
-    fi
+    echo "   No valid tracking state – using --resync for initial sync"
+    run_and_log rclone bisync "$SYNC_LOCAL" "$SYNC_REMOTE" $RCLONE_OPTS --resync || job1_rc=$?
 fi
 echo ""
 
@@ -401,16 +459,17 @@ echo "   Local:  $UPLOAD_LOCAL"
 echo "   Remote: $UPLOAD_REMOTE"
 echo "   ⚠️  WARNING: Local files will be DELETED after upload!"
 echo ""
-if [ -z "$(ls -A "$UPLOAD_LOCAL" 2>/dev/null)" ]; then
+
+job2_rc=0
+if [ -z "$(ls -A "$UPLOAD_LOCAL" 2>/dev/null || true)" ]; then
     echo "   Local folder empty. Nothing to upload."
 else
-    run_and_log "move to $UPLOAD_REMOTE" rclone move "$UPLOAD_LOCAL" "$UPLOAD_REMOTE" $RCLONE_OPTS --delete-empty-src-dirs -P
-    job2_rc=$?
+    run_and_log rclone move "$UPLOAD_LOCAL" "$UPLOAD_REMOTE" $RCLONE_OPTS --delete-empty-src-dirs -P || job2_rc=$?
 fi
 
 # --- Report failures ---
 has_failures=false
-if [ "${job1_rc:-0}" -ne 0 ]; then
+if [ "$job1_rc" -ne 0 ]; then
     echo ""
     echo "   ✗ Bisync failed (exit code: $job1_rc)"
     echo "   Common fixes:"
@@ -421,7 +480,7 @@ if [ "${job1_rc:-0}" -ne 0 ]; then
     # Write error log (rclone already logged to journal, save to file too)
     log_msg "✗ Bisync failed (exit: $job1_rc)"
 fi
-if [ "${job2_rc:-0}" -ne 0 ]; then
+if [ "$job2_rc" -ne 0 ]; then
     echo ""
     echo "   ✗ Upload job failed (exit code: $job2_rc)"
     has_failures=true
@@ -464,7 +523,16 @@ show_tree "$UPLOAD_REMOTE_PATH"
 echo ""
 echo "=== [6/6] Setting Up Automatic Sync ==="
 echo ""
-setup_sync_timer "2min"
+if [ "$(uname -s)" = "Linux" ]; then
+    if ! setup_sync_timer "$SYNC_INTERVAL"; then
+        echo "⚠️  Could not install the systemd timer (sync itself completed)."
+    fi
+else
+    echo "   Automatic scheduling is not installed on this platform."
+    echo "   On macOS, install the LaunchAgent once:"
+    echo "     cp \"$SCRIPT_DIR/rclone-sync.plist\" ~/Library/LaunchAgents/"
+    echo '     launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/rclone-sync.plist'
+fi
 
 echo ""
 if [ "$has_failures" = true ]; then

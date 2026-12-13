@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Minimal systemctl simulator used by the test suite.
+set -u
+printf 'systemctl %s\n' "$*" >> "${FAKE_SYSTEMCTL_LOG:-/dev/null}"
+exit 0

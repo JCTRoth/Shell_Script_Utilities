@@ -14,7 +14,10 @@
     launchctl kickstart gui/$(id -u)/local.rclone.sync
 
   View logs:
-    tail -f ~/00_Sync/.rclone_sync.log
+    tail -f ~/.rclone_sync.log
+
+  NOTE: replace /Users/jonas and the script path below with your own
+  account and checkout location before installing.
 -->
 <plist version="1.0">
 <dict>
@@ -45,10 +48,10 @@
     <false/>
 
     <key>StandardOutPath</key>
-    <string>/Users/jonas/00_Sync/.rclone_sync.log</string>
+    <string>/Users/jonas/.rclone_sync.log</string>
 
     <key>StandardErrorPath</key>
-    <string>/Users/jonas/00_Sync/.rclone_sync.log</string>
+    <string>/Users/jonas/.rclone_sync.log</string>
 
     <key>ProcessType</key>
     <string>Background</string>

@@ -1,0 +1,238 @@
+#!/usr/bin/env bash
+# Minimal rclone simulator used by the test suite.
+# Remote files live under $FAKE_RCLONE_STATE/<remote>/<path>.
+# Every invocation is appended to $FAKE_RCLONE_LOG.
+set -u
+
+state="${FAKE_RCLONE_STATE:?FAKE_RCLONE_STATE is required}"
+log="${FAKE_RCLONE_LOG:?FAKE_RCLONE_LOG is required}"
+printf 'rclone %s\n' "$*" >> "$log"
+
+fail_for() {
+    local key="$1" times="${2:-0}" counter count=0
+    [ "$times" -gt 0 ] || return 1
+    counter="$state/.fail-$key"
+    if [ -f "$counter" ]; then
+        count=$(cat "$counter")
+    fi
+    if [ "$count" -lt "$times" ]; then
+        echo $((count + 1)) > "$counter"
+        return 0
+    fi
+    return 1
+}
+
+remote_dir() {
+    local target="$1" remote path dir
+    remote="${target%%:*}"
+    path="${target#*:}"
+    if [ "$remote" = "$target" ]; then
+        echo "not a remote:path argument: $target" >&2
+        exit 2
+    fi
+    dir="$state/$remote"
+    if [ -n "$path" ]; then
+        dir="$dir/$path"
+    fi
+    printf '%s' "$dir"
+}
+
+session_component() {
+    printf '%s' "$1" \
+        | sed 's|^[/\\]*||; s|[/\\]*$||' \
+        | sed 's/[[:space:]\\/:?*]/_/g' \
+        | sed 's/{[^}]*}//'
+}
+
+list_dir() {
+    local dir="$1" files_only="$2" dirs_only="$3" entry name
+    for entry in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
+        [ -e "$entry" ] || continue
+        name=$(basename "$entry")
+        if [ -d "$entry" ]; then
+            [ "$files_only" = true ] && continue
+            printf '%s/\n' "$name"
+        else
+            [ "$dirs_only" = true ] && continue
+            printf '%s\n' "$name"
+        fi
+    done
+}
+
+cmd="${1:-}"
+[ $# -gt 0 ] && shift
+
+case "$cmd" in
+    version)
+        echo "rclone v1.99.0-fake"
+        ;;
+    help)
+        echo "bisync"
+        ;;
+    listremotes)
+        if [ "${FAKE_RCLONE_FAIL_LISTREMOTES:-0}" = 1 ]; then
+            echo "simulated listremotes failure" >&2
+            exit 1
+        fi
+        if [ -f "$state/remotes" ]; then
+            while IFS= read -r name; do
+                [ -n "$name" ] && printf '%s:\n' "$name"
+            done < "$state/remotes"
+        fi
+        ;;
+    config)
+        if [ "${1:-}" = "paths" ]; then
+            echo "Config file: $HOME/.config/rclone/rclone.conf"
+            echo "Cache dir:   $HOME/.cache/rclone"
+            echo "Temp dir:    /tmp"
+        fi
+        ;;
+    lsd)
+        if [ "${FAKE_RCLONE_FAIL_LSD:-0}" = 1 ]; then
+            echo "simulated lsd failure" >&2
+            exit 1
+        fi
+        target="${1:-}"
+        remote="${target%%:*}"
+        if [ ! -d "$state/$remote" ]; then
+            echo "directory not found" >&2
+            exit 3
+        fi
+        ;;
+    lsf)
+        if [ "${FAKE_RCLONE_FAIL_LSF:-0}" = 1 ]; then
+            echo "simulated lsf failure" >&2
+            exit 1
+        fi
+        target=""
+        files_only=false
+        dirs_only=false
+        while [ $# -gt 0 ]; do
+            case "$1" in
+                --max-depth) shift ;;
+                --files-only) files_only=true ;;
+                --dirs-only) dirs_only=true ;;
+                -*) ;;
+                *) target="$1" ;;
+            esac
+            shift
+        done
+        [ -n "$target" ] || { echo "missing remote:path" >&2; exit 2; }
+        dir=$(remote_dir "$target")
+        if [ ! -d "$dir" ]; then
+            echo "directory not found" >&2
+            exit 3
+        fi
+        list_dir "$dir" "$files_only" "$dirs_only"
+        ;;
+    mkdir)
+        target="${1:-}"
+        dir=$(remote_dir "$target")
+        mkdir -p "$dir"
+        ;;
+    copyto)
+        src="${1:-}"
+        target="${2:-}"
+        dir=$(remote_dir "$target")
+        mkdir -p "$(dirname "$dir")"
+        cp "$src" "$dir"
+        ;;
+    cat)
+        target="${1:-}"
+        dir=$(remote_dir "$target")
+        cat "$dir"
+        ;;
+    delete)
+        target="${1:-}"
+        dir=$(remote_dir "$target")
+        rm -f "$dir"
+        ;;
+    rmdir)
+        target="${1:-}"
+        dir=$(remote_dir "$target")
+        rmdir "$dir" 2>/dev/null || true
+        ;;
+    about)
+        if [ "${FAKE_RCLONE_FAIL_ABOUT:-0}" = 1 ]; then
+            echo "simulated about failure" >&2
+            exit 1
+        fi
+        echo "Total:   1 GiB"
+        echo "Used:    1 MiB"
+        echo "Free:    1023 MiB"
+        ;;
+    bisync)
+        local_path="${1:-}"
+        target="${2:-}"
+        shift 2 2>/dev/null || true
+        dry=false
+        for arg in "$@"; do
+            [ "$arg" = "--dry-run" ] && dry=true
+        done
+        if fail_for bisync "${FAKE_RCLONE_BISYNC_FAIL_TIMES:-0}"; then
+            echo "simulated bisync failure" >&2
+            exit 1
+        fi
+        if [ "$dry" = true ]; then
+            exit 0
+        fi
+        dir=$(remote_dir "$target")
+        mkdir -p "$dir"
+        if [ -d "$local_path" ]; then
+            cp -a "$local_path/." "$dir/"
+        fi
+        track_dir="$HOME/.cache/rclone/bisync"
+        mkdir -p "$track_dir"
+        safe_local=$(session_component "$local_path")
+        safe_remote=$(session_component "$target")
+        : > "$track_dir/${safe_local}..${safe_remote}.path1.lst"
+        : > "$track_dir/${safe_local}..${safe_remote}.path2.lst"
+        ;;
+    move)
+        local_path="${1:-}"
+        target="${2:-}"
+        shift 2 2>/dev/null || true
+        dry=false
+        for arg in "$@"; do
+            [ "$arg" = "--dry-run" ] && dry=true
+        done
+        if fail_for move "${FAKE_RCLONE_MOVE_FAIL_TIMES:-0}"; then
+            echo "simulated move failure" >&2
+            exit 1
+        fi
+        if [ "$dry" = true ]; then
+            exit 0
+        fi
+        dir=$(remote_dir "$target")
+        mkdir -p "$dir"
+        if [ -d "$local_path" ]; then
+            cp -a "$local_path/." "$dir/"
+            find "$local_path" -mindepth 1 -delete 2>/dev/null || true
+        fi
+        ;;
+    sync)
+        local_path="${1:-}"
+        target="${2:-}"
+        shift 2 2>/dev/null || true
+        dry=false
+        for arg in "$@"; do
+            [ "$arg" = "--dry-run" ] && dry=true
+        done
+        if fail_for sync "${FAKE_RCLONE_SYNC_FAIL_TIMES:-0}"; then
+            echo "simulated sync failure" >&2
+            exit 1
+        fi
+        if [ "$dry" = true ]; then
+            exit 0
+        fi
+        dir=$(remote_dir "$target")
+        mkdir -p "$dir"
+        if [ -d "$local_path" ]; then
+            cp -a "$local_path/." "$dir/"
+        fi
+        ;;
+    *)
+        echo "fake rclone: unsupported command: ${cmd:-<none>}" >&2
+        exit 2
+        ;;
+esac

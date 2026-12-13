@@ -1,68 +1,83 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # Rclone Sync Monitor – continuously shows rclone sync activity
-# Place in ~/00_Sync/ and run alongside setup_ryclone.sh for live monitoring
+# Run alongside setup_ryclone.sh or setup_ryclone_headless.sh.
+# Use --once for a single snapshot (scripts / tests).
 # ==============================================================================
 
 set -euo pipefail
 
 REFRESH_INTERVAL=2  # seconds between refreshes
+ONCE=false
+CONFIG_FILE="$HOME/.config/rclone-sync/config"
+
+usage() {
+    cat <<'EOF'
+Usage:
+  ./monitor_ryclone.sh          # refresh every 2 seconds (Ctrl+C to stop)
+  ./monitor_ryclone.sh --once   # print one snapshot and exit
+EOF
+}
+
+case "${1:-}" in
+    --once) ONCE=true ;;
+    -h|--help) usage; exit 0 ;;
+    "") ;;
+    *) usage; exit 1 ;;
+esac
 
 # ------------------------------------------------------------------------------
-# Find the main sync script's config (same folder as this monitor)
+# Read the runtime configuration written by setup_ryclone.sh
 # ------------------------------------------------------------------------------
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-CONFIG_FILE="${SCRIPT_DIR}/setup_ryclone.sh"
+config_value() {
+    local key="$1"
+    if [ -f "$CONFIG_FILE" ]; then
+        grep -m1 "^${key}=" "$CONFIG_FILE" 2>/dev/null | cut -d= -f2- || true
+    fi
+}
 
-# Parse remote folder names from the setup script (fallback defaults)
-if [ -f "$CONFIG_FILE" ]; then
-    SYNC_REMOTE_PATH=$(grep "^SYNC_REMOTE_PATH=" "$CONFIG_FILE" | head -1 | cut -d'"' -f2)
-    UPLOAD_REMOTE_PATH=$(grep "^UPLOAD_REMOTE_PATH=" "$CONFIG_FILE" | head -1 | cut -d'"' -f2)
-    LOG_FILE=$(grep "^LOG_FILE=" "$CONFIG_FILE" | head -1 | cut -d'"' -f2)
-fi
-SYNC_REMOTE_PATH="${SYNC_REMOTE_PATH:-00_Sync}"
-UPLOAD_REMOTE_PATH="${UPLOAD_REMOTE_PATH:-00_Upload_Images}"
-LOG_FILE="${LOG_FILE:-$HOME/00_Sync/.rclone_sync.log}"
+SYNC_LOCAL_DIR="$HOME/00_Sync"
+UPLOAD_LOCAL_DIR="$HOME/00_Upload_Images"
+SYNC_REMOTE_PATH="00_Sync"
+UPLOAD_REMOTE_PATH="00_Upload_Images"
+LOG_FILE="$HOME/.rclone_sync.log"
 
-SYNC_LOCAL_DIR="${HOME}/${SYNC_REMOTE_PATH}"
-UPLOAD_LOCAL_DIR="${HOME}/${UPLOAD_REMOTE_PATH}"
+value=$(config_value sync_local)
+if [ -n "$value" ]; then SYNC_LOCAL_DIR="$value"; fi
+value=$(config_value upload_local)
+if [ -n "$value" ]; then UPLOAD_LOCAL_DIR="$value"; fi
+value=$(config_value sync_remote_path)
+if [ -n "$value" ]; then SYNC_REMOTE_PATH="$value"; fi
+value=$(config_value upload_remote_path)
+if [ -n "$value" ]; then UPLOAD_REMOTE_PATH="$value"; fi
+value=$(config_value log_file)
+if [ -n "$value" ]; then LOG_FILE="$value"; fi
 
 # ------------------------------------------------------------------------------
-# Helper: print a section header
+# Helpers
 # ------------------------------------------------------------------------------
 header() {
     local label="$1"
     printf "\e[1;34m─── %s ─────────────────────────────────────────────\e[0m\n" "$label"
 }
 
-# ------------------------------------------------------------------------------
-# Helper: print a labelled value
-# ------------------------------------------------------------------------------
-info_line() {
-    local key="$1" val="$2"
-    printf "  \e[1m%-22s\e[0m %s\n" "$key" "$val"
-}
-
-# ------------------------------------------------------------------------------
-# Detect the first configured remote
-# ------------------------------------------------------------------------------
-detect_remote() {
-    # Simply use the first configured remote (same approach as setup_ryclone.sh)
-    rclone listremotes 2>/dev/null | head -1 | sed 's/:$//'
-}
-
-# ------------------------------------------------------------------------------
-# Show last N lines from the sync log
-# ------------------------------------------------------------------------------
 show_recent_activity() {
-    local logfile="$LOG_FILE"
     local max_lines=8
-
-    if [ -f "$logfile" ] && [ -s "$logfile" ]; then
+    if [ -f "$LOG_FILE" ] && [ -s "$LOG_FILE" ]; then
         echo ""
-        header "Recent Activity (last sync run)"
-        tail -"$max_lines" "$logfile" | sed 's/^/  /'
+        header "Recent Activity"
+        tail -"$max_lines" "$LOG_FILE" | sed 's/^/  /'
     fi
+}
+
+detect_remote() {
+    local configured
+    configured=$(config_value remote)
+    if [ -n "$configured" ] && rclone listremotes 2>/dev/null | grep -Fxq -- "${configured}:"; then
+        printf '%s\n' "$configured"
+        return 0
+    fi
+    rclone listremotes 2>/dev/null | head -1 | sed 's/:$//' || true
 }
 
 # ------------------------------------------------------------------------------
@@ -74,9 +89,12 @@ cleanup() {
 }
 trap cleanup SIGINT SIGTERM
 
-tput civis 2>/dev/null || true  # hide cursor
+if [ "$ONCE" = false ]; then
+    tput civis 2>/dev/null || true  # hide cursor
+fi
+
 while true; do
-    clear
+    clear 2>/dev/null || true
 
     printf "\e[1;36m╔══════════════════════════════════════════════════════════════╗\n"
     printf "\e[1;36m║  \e[1;37mRCLONE SYNC MONITOR\e[0m  \e[36m%-48s\e[1;36m║\n" "$(date "+%Y-%m-%d %H:%M:%S")"
@@ -102,10 +120,12 @@ while true; do
     echo ""
     header "Local Storage"
     if [ -d "$SYNC_LOCAL_DIR" ]; then
-        printf "  \e[1m%-22s\e[0m %s (%s)\n" "Sync folder" "$SYNC_LOCAL_DIR" "$(du -sh "$SYNC_LOCAL_DIR" 2>/dev/null | cut -f1)"
+        size=$(du -sh "$SYNC_LOCAL_DIR" 2>/dev/null | cut -f1 || true)
+        printf "  \e[1m%-22s\e[0m %s (%s)\n" "Sync folder" "$SYNC_LOCAL_DIR" "${size:-?}"
     fi
     if [ -d "$UPLOAD_LOCAL_DIR" ]; then
-        printf "  \e[1m%-22s\e[0m %s (%s)\n" "Upload folder" "$UPLOAD_LOCAL_DIR" "$(du -sh "$UPLOAD_LOCAL_DIR" 2>/dev/null | cut -f1)"
+        size=$(du -sh "$UPLOAD_LOCAL_DIR" 2>/dev/null | cut -f1 || true)
+        printf "  \e[1m%-22s\e[0m %s (%s)\n" "Upload folder" "$UPLOAD_LOCAL_DIR" "${size:-?}"
     fi
 
     # -- Remote Storage --
@@ -113,24 +133,29 @@ while true; do
     if [ -n "$remote" ]; then
         echo ""
         header "Cloud Storage  ($remote)"
-        rclone about "${remote}:" 2>/dev/null | while IFS= read -r line; do echo "  $line"; done
+        about=$(rclone about "${remote}:" 2>/dev/null || true)
+        if [ -n "$about" ]; then
+            echo "$about" | sed 's/^/  /'
+        else
+            echo "  (quota unavailable)"
+        fi
 
         for sub in "$SYNC_REMOTE_PATH" "$UPLOAD_REMOTE_PATH"; do
             full="${remote}:${sub}"
-            count=$(rclone lsf "$full" 2>/dev/null | wc -l)
-            printf "  \e[1m%-22s\e[0m %d items\n" "$full" "$count"
+            count=$(rclone lsf "$full" 2>/dev/null | wc -l | tr -d ' ' || true)
+            printf "  \e[1m%-22s\e[0m %s items\n" "$full" "${count:-0}"
         done
     fi
 
     # -- Last lines of log --
-    if [ -f "$LOG_FILE" ] && [ -s "$LOG_FILE" ]; then
-        echo ""
-        header "Recent Activity"
-        tail -8 "$LOG_FILE" | sed 's/^/  /'
-    fi
+    show_recent_activity
 
     echo ""
     printf "  \e[2mPress Ctrl+C to stop monitoring (refreshes every ${REFRESH_INTERVAL}s)\e[0m\n"
 
+    if [ "$ONCE" = true ]; then
+        tput cnorm 2>/dev/null || true
+        break
+    fi
     sleep "$REFRESH_INTERVAL"
 done
